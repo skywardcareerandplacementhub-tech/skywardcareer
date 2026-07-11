@@ -275,19 +275,10 @@ function createApp(options = {}) {
     auth: { persistSession: false },
     global: { fetch: externalFetch }
   });
-  const sessions = new Map();
-  // Background session cleanup task
-  const sessionCleanupInterval = setInterval(() => {
-    const now = Date.now();
-    for (const [token, session] of sessions.entries()) {
-      if (session.expiresAt < now) {
-        sessions.delete(token);
-      }
-    }
-  }, 30 * 60 * 1000);
-  if (sessionCleanupInterval.unref) {
-    sessionCleanupInterval.unref();
-  }
+  // Sessions are stateless: the signed session payload lives entirely inside
+  // the cookie (see encodeSession/decodeSession). This is required for
+  // serverless platforms like Vercel, where each request may be handled by a
+  // different, ephemeral instance that would not share an in-memory store.
   const globalLimiter = new RateLimiter(100, 60 * 1000);       // 100 requests per minute
   const loginLimiter = new RateLimiter(10, 15 * 60 * 1000);     // 10 attempts per 15 minutes
   const leadsLimiter = new RateLimiter(5, 60 * 60 * 1000);     // 5 submissions per hour
@@ -546,17 +537,29 @@ function createApp(options = {}) {
     return crypto.createHmac("sha256", sessionSecret).update(token).digest("hex");
   }
 
-  function currentSession(req) {
-    const raw = cookiesFrom(req).skyward_session;
+  // Encode the session payload into a signed, self-contained cookie value.
+  // Format: base64url(JSON payload) + "." + HMAC-SHA256 signature.
+  function encodeSession(data) {
+    const payload = Buffer.from(JSON.stringify(data)).toString("base64url");
+    return `${payload}.${sign(payload)}`;
+  }
+
+  function decodeSession(raw) {
     if (!raw) return null;
-    const [token, signature] = raw.split(".");
-    if (!token || !signature || !safeEqual(sign(token), signature)) return null;
-    const session = sessions.get(token);
-    if (!session || session.expiresAt < Date.now()) {
-      sessions.delete(token);
+    const [payload, signature] = raw.split(".");
+    if (!payload || !signature || !safeEqual(sign(payload), signature)) return null;
+    try {
+      return JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    } catch {
       return null;
     }
-    return { token, ...session };
+  }
+
+  function currentSession(req) {
+    const raw = cookiesFrom(req).skyward_session;
+    const session = decodeSession(raw);
+    if (!session || session.expiresAt < Date.now()) return null;
+    return { token: raw, ...session };
   }
 
   function requireAuth(req, res) {
@@ -903,20 +906,19 @@ function createApp(options = {}) {
         await logAudit(user.id, "login", {}, ipAddress);
       }
 
-      const token = crypto.randomBytes(32).toString("hex");
       const csrfToken = crypto.randomBytes(24).toString("hex");
-      sessions.set(token, { 
-        csrfToken, 
-        expiresAt: Date.now() + SESSION_MAX_AGE, 
+      const sessionData = {
+        csrfToken,
+        expiresAt: Date.now() + SESSION_MAX_AGE,
         userId: user.id,
         email: user.email,
         role: user.role,
         permissions: user.permissions
-      });
+      };
       const isProduction = process.env.NODE_ENV === "production" || !(req.headers.host || "").includes("localhost");
       res.setHeader(
         "Set-Cookie",
-        `skyward_session=${token}.${sign(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MAX_AGE / 1000}${isProduction ? "; Secure" : ""}`
+        `skyward_session=${encodeSession(sessionData)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MAX_AGE / 1000}${isProduction ? "; Secure" : ""}`
       );
       return sendJson(res, 200, { email: user.email, role: user.role, permissions: user.permissions, csrfToken });
     }
@@ -961,7 +963,6 @@ function createApp(options = {}) {
     if (req.method === "POST" && pathname === "/api/admin/logout") {
       const session = requireAuth(req, res);
       if (!session || !verifyCsrf(req, res, session)) return;
-      sessions.delete(session.token);
       res.setHeader("Set-Cookie", "skyward_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
       return sendJson(res, 200, { message: "Logged out." });
     }
