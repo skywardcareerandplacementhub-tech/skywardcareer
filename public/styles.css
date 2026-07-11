@@ -2798,6 +2798,10 @@ th {
   gap: 16px;
   margin-bottom: 16px;
 }
+.job-card-header > div:last-child {
+  flex: 1;
+  min-width: 0;
+}
 
 .job-card-logo, .job-card-logo-placeholder {
   width: 48px;

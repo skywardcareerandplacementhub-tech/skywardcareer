@@ -1967,16 +1967,24 @@ function safeEqual(left, right) {
 }
 
 function ensureStore(dataDir) {
-  fs.mkdirSync(dataDir, { recursive: true });
-  fs.mkdirSync(path.join(dataDir, "uploads"), { recursive: true });
-  const postsPath = path.join(dataDir, "posts.json");
-  const leadsPath = path.join(dataDir, "leads.json");
-  const galleryPath = path.join(dataDir, "gallery.json");
-  const contentPath = path.join(dataDir, "content.json");
-  if (!fs.existsSync(postsPath)) fs.writeFileSync(postsPath, `${JSON.stringify(defaultPosts, null, 2)}\n`, "utf8");
-  if (!fs.existsSync(leadsPath)) fs.writeFileSync(leadsPath, "[]\n", "utf8");
-  if (!fs.existsSync(galleryPath)) fs.writeFileSync(galleryPath, "[]\n", "utf8");
-  if (!fs.existsSync(contentPath)) fs.writeFileSync(contentPath, "{}\n", "utf8");
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(path.join(dataDir, "uploads"), { recursive: true });
+    const postsPath = path.join(dataDir, "posts.json");
+    const leadsPath = path.join(dataDir, "leads.json");
+    const galleryPath = path.join(dataDir, "gallery.json");
+    const contentPath = path.join(dataDir, "content.json");
+    if (!fs.existsSync(postsPath)) fs.writeFileSync(postsPath, `${JSON.stringify(defaultPosts, null, 2)}\n`, "utf8");
+    if (!fs.existsSync(leadsPath)) fs.writeFileSync(leadsPath, "[]\n", "utf8");
+    if (!fs.existsSync(galleryPath)) fs.writeFileSync(galleryPath, "[]\n", "utf8");
+    if (!fs.existsSync(contentPath)) fs.writeFileSync(contentPath, "{}\n", "utf8");
+  } catch (error) {
+    // On serverless platforms (e.g. Vercel) the deployment filesystem is
+    // read-only outside of /tmp, so the local JSON store cannot be created.
+    // Supabase is the source of truth, so this is non-fatal — reads fall back
+    // to defaults and writes are best-effort.
+    console.warn("⚠️ Local data store is not writable (read-only filesystem?). Continuing with Supabase as the source of truth. Details:", error.message);
+  }
 }
 
 function parseMultipart(buffer, boundary) {
@@ -2056,5 +2064,15 @@ if (require.main === module) {
   });
 }
 
-app.createApp = createApp;
-module.exports = app;
+// Serverless platforms such as Vercel invoke an exported request handler
+// directly rather than calling .listen(). Forwarding into the existing HTTP
+// server keeps behaviour identical to local development (routing, security
+// headers, static file serving and API handling all run unchanged).
+function handler(req, res) {
+  app.emit("request", req, res);
+}
+
+handler.createApp = createApp;
+handler.server = app;
+
+module.exports = handler;
